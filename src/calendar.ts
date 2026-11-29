@@ -1,13 +1,11 @@
 import type Database from 'better-sqlite3';
-import { existsSync } from 'fs';
 import { openDB, columnsOf, hasTable } from './utils/sqlite.js';
-import { expandHome } from './utils/paths.js';
+import { expandHome, pathState, FULL_DISK_ACCESS_HINT } from './utils/paths.js';
 import {
   coreDataToDate,
   dateToCoreData,
   parseDateArg,
   startOfLocalDay,
-  addLocalDays,
   localDateString,
   localISOString,
 } from './utils/dates.js';
@@ -28,8 +26,12 @@ const DAY_SECONDS = 86400;
 const log = (...args: unknown[]) => console.error('[apple-calendar]', ...args);
 
 function openCalendarDB(): Database.Database {
-  const path = CALENDAR_DB_CANDIDATES.find(candidate => existsSync(expandHome(candidate)));
+  const states = CALENDAR_DB_CANDIDATES.map(candidate => pathState(expandHome(candidate)));
+  const path = CALENDAR_DB_CANDIDATES[states.indexOf('present')];
   if (!path) {
+    if (states.includes('denied')) {
+      throw new Error(`Cannot read the Apple Calendar database. ${FULL_DISK_ACCESS_HINT}`);
+    }
     throw new Error(
       'Apple Calendar database not found. Checked:\n' +
       CALENDAR_DB_CANDIDATES.map(p => `  - ${p}`).join('\n') +
@@ -122,8 +124,9 @@ export function handleCalendarTool(name: string, args: Record<string, unknown>):
 // --- Tool handlers ---
 
 function handleToday() {
-  const start = startOfLocalDay(new Date());
-  const end = addLocalDays(start, 1);
+  const now = new Date();
+  const start = startOfLocalDay(now);
+  const end = startOfLocalDay(now, 1);
   const db = openCalendarDB();
   try {
     return ok(eventsBetween(db, start, end, 500).map(formatOccurrence));
@@ -139,9 +142,9 @@ function handleRange(args: Record<string, unknown>) {
   if (!end) throw new UserError('Invalid end_date — use ISO 8601 format (e.g. 2025-03-31)');
 
   // A plain end date means "through the end of that day".
-  const endExclusive = end.dateOnly ? addLocalDays(end.date, 1) : end.date;
+  const endExclusive = end.dateOnly ? startOfLocalDay(end.date, 1) : end.date;
   if (endExclusive.getTime() <= start.date.getTime()) {
-    throw new UserError('end_date must not be before start_date.');
+    throw new UserError('end_date must be after start_date.');
   }
 
   const limit = intArg(args, 'limit', 200, { max: 2000 });
@@ -186,7 +189,8 @@ function handleSearch(args: Record<string, unknown>) {
     const nextStart = hasTable(db, 'OccurrenceCache')
       ? `(SELECT MIN(COALESCE(o.occurrence_start_date, o.occurrence_date))
             FROM OccurrenceCache o
-           WHERE o.event_id = ci.ROWID AND o.occurrence_date >= @now)`
+           WHERE o.event_id = ci.ROWID
+             AND COALESCE(o.occurrence_start_date, o.occurrence_date) >= @now)`
       : 'NULL';
 
     const rows = db.prepare(`
@@ -259,7 +263,7 @@ function handleUpcoming(args: Record<string, unknown>) {
       found.push(...rows.map(fromItem).filter(o => o.start.getTime() >= cutoff));
     }
 
-    return ok(sortOccurrences(found).slice(0, count).map(formatOccurrence));
+    return ok(uniqueOccurrences(found).slice(0, count).map(formatOccurrence));
   } finally {
     db.close();
   }
@@ -292,6 +296,7 @@ interface Occurrence {
 function eventQueryParts(db: Database.Database) {
   const itemCols = columnsOf(db, 'CalendarItem');
   const withLocation = itemCols.has('location_id') && hasTable(db, 'Location');
+  const withStore = hasTable(db, 'Store') && columnsOf(db, 'Store').has('disabled');
 
   const columns = `
         ci.ROWID AS id,
@@ -306,11 +311,14 @@ function eventQueryParts(db: Database.Database) {
 
   const joins = `
       LEFT JOIN Calendar c ON c.ROWID = ci.calendar_id
+      ${withStore ? 'LEFT JOIN Store s ON s.ROWID = c.store_id' : ''}
       ${withLocation ? 'LEFT JOIN Location l ON l.ROWID = ci.location_id' : ''}`;
 
   // Skip hidden items, cancelled events (status 3, as in EventKit's
-  // EKEventStatus), and — where the store mixes them in — reminders.
+  // EKEventStatus), calendars of a disabled account, and — where the store
+  // mixes them in — reminders.
   const visible = [
+    withStore ? 'COALESCE(s.disabled, 0) = 0' : '1',
     itemCols.has('hidden') ? 'COALESCE(ci.hidden, 0) = 0' : '1',
     itemCols.has('status') ? 'COALESCE(ci.status, 0) != 3' : '1',
     itemCols.has('entity_type') ? '(ci.entity_type IS NULL OR ci.entity_type = 2)' : '1',
@@ -405,7 +413,7 @@ function eventsBetween(db: Database.Database, start: Date, end: Date, limit: num
     }));
   }
 
-  return sortOccurrences(found).slice(0, limit);
+  return uniqueOccurrences(found).slice(0, limit);
 }
 
 /** A row from OccurrenceCache: start and end are already real instants. */
@@ -440,6 +448,20 @@ function fromItem(row: EventRow): Occurrence {
 
 function sortOccurrences(list: Occurrence[]): Occurrence[] {
   return list.sort((a, b) => a.start.getTime() - b.start.getTime() || a.row.id - b.row.id);
+}
+
+/**
+ * Sorted, with repeats removed. An event that straddles the edge of the
+ * occurrence cache is found once in the cache and once by the fallback.
+ */
+function uniqueOccurrences(list: Occurrence[]): Occurrence[] {
+  const seen = new Set<string>();
+  return sortOccurrences(list).filter(o => {
+    const key = `${o.row.id}:${o.start.getTime()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function formatOccurrence({ row, start, end }: Occurrence) {

@@ -364,6 +364,7 @@ function handleByFolder(args: Record<string, unknown>) {
 export function textToNoteHTML(text: string): string {
   const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return text
+    .replace(/(\r\n|\r|\n)$/, '') // one trailing line break is not an extra empty paragraph
     .split(/\r\n|\r|\n/)
     .map(line => `<div>${line === '' ? '<br>' : escape(line)}</div>`)
     .join('');
@@ -439,8 +440,14 @@ export function jxaReadNote(p: { id: string; title: string | null }): NoteBody |
     props = null;
   }
   if (!props && p.title) {
+    // Fall back to the title only when it identifies exactly one note; the
+    // same note can be listed more than once, so compare ids, not the count.
     var matches = app.notes.whose({ name: p.title });
-    if (matches.length > 0) props = matches[0].properties();
+    var ids = matches.id();
+    var distinct = 0;
+    for (var i = 0; i < ids.length; i++) if (ids.indexOf(ids[i]) === i) distinct++;
+    if (distinct === 1) props = matches[0].properties();
+    else if (distinct > 1) return { error: 'The Notes app has ' + distinct + ' notes with that title and could not tell which one was meant.' };
   }
   if (!props) return { error: 'The Notes app could not find that note.' };
 

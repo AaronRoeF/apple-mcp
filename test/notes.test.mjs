@@ -134,6 +134,8 @@ test('older layout: creation date in ZCREATIONDATE1, no folder types', t => {
 
 test('textToNoteHTML keeps line breaks and literal angle brackets', () => {
   assert.equal(textToNoteHTML('one\ntwo'), '<div>one</div><div>two</div>');
+  assert.equal(textToNoteHTML('one\ntwo\n'), '<div>one</div><div>two</div>'); // a final newline is not an empty paragraph
+  assert.equal(textToNoteHTML('one\n\n'), '<div>one</div><div><br></div>');
   assert.equal(textToNoteHTML('a\r\n\r\nb'), '<div>a</div><div><br></div><div>b</div>');
   assert.equal(textToNoteHTML('if a < b && b > c'), '<div>if a &lt; b &amp;&amp; b &gt; c</div>');
   assert.equal(textToNoteHTML('<script>x</script>'), '<div>&lt;script&gt;x&lt;/script&gt;</div>');
@@ -148,7 +150,7 @@ function fakeNotes({ notes = [], folders = ['Notes', 'Recipes'], defaultFolder =
     notes: { push: note => created.push({ folder: name, ...note }) },
   }));
   const list = items => {
-    const coll = { byId: id => { const n = items.find(x => x.id === id); if (!n) throw new Error("Can't get object."); return n; } };
+    const coll = { byId: id => { const n = items.find(x => x.id === id); if (!n) throw new Error("Can't get object."); return n; }, id: () => items.map(x => x.id) };
     coll.whose = ({ name }) => { const hits = items.filter(x => x.name().toLowerCase() === name.toLowerCase()); return Object.assign(list(hits), { length: hits.length, 0: hits[0] }); };
     return coll;
   };
@@ -172,6 +174,21 @@ test('jxaReadNote: by id, falling back to title, locked and missing notes', () =
   assert.deepEqual(jxaReadNote({ id: 'x-coredata://S/ICNote/p999', title: 'Plan' }), expected);
   assert.match(jxaReadNote({ id: 'x-coredata://S/ICNote/p2', title: 'Secret' }).error, /locked/);
   assert.match(jxaReadNote({ id: 'x-coredata://S/ICNote/p999', title: 'Nope' }).error, /could not find/);
+});
+
+test('jxaReadNote: the title fallback refuses to guess between different notes', () => {
+  const when = new Date('2026-01-02T03:04:05Z');
+  const base = { name: 'Plan', passwordProtected: false, creationDate: when, modificationDate: when };
+  const a = { ...base, id: 'x-coredata://S/ICNote/p1', plaintext: 'the right one' };
+  const b = { ...base, id: 'x-coredata://S/ICNote/p2', plaintext: 'A DIFFERENT NOTE' };
+
+  // Two notes share the title and the id did not resolve: say so, don't return one of them.
+  fakeNotes({ notes: [a, b] });
+  assert.match(jxaReadNote({ id: 'x-coredata://S/ICNote/p999', title: 'Plan' }).error, /2 notes with that title/);
+
+  // The Notes app can list one note more than once; that is still one note.
+  fakeNotes({ notes: [a, a, a] });
+  assert.equal(jxaReadNote({ id: 'x-coredata://S/ICNote/p999', title: 'Plan' }).body, 'the right one');
 });
 
 test('jxaCreateNote: default folder, named folder, missing folder', () => {

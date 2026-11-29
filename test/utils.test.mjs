@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 
 import { intArg, strArg, requireStr, boolArg, likePattern } from '../dist/utils/args.js';
-import { parseDateArg, localISOString, localDateString, addLocalDays, coreDataToISO, dateToCoreData } from '../dist/utils/dates.js';
+import { parseDateArg, localISOString, localDateString, addLocalDays, startOfLocalDay, coreDataToISO, dateToCoreData } from '../dist/utils/dates.js';
+import { pathState } from '../dist/utils/paths.js';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { parseBinaryPlist } from '../dist/utils/bplist.js';
 import { buildJXAScript, runJXA, describeJXAError } from '../dist/utils/jxa.js';
 import { UserError } from '../dist/utils/result.js';
@@ -32,6 +35,7 @@ test('string and boolean arguments', () => {
   assert.throws(() => requireStr({}, 'query'), /Missing required parameter: query/);
   assert.equal(boolArg({ x: 'true' }, 'x'), true);
   assert.equal(boolArg({}, 'x'), false);
+  assert.equal(boolArg({ x: '' }, 'x', true), true);
   assert.throws(() => boolArg({ x: 'yes' }, 'x'), UserError);
 });
 
@@ -57,6 +61,45 @@ test('date-times and bad dates', () => {
   assert.equal(parseDateArg('2026-12-01T09:30:00Z').date.toISOString(), '2026-12-01T09:30:00.000Z');
   assert.equal(parseDateArg('garbage'), null);
   assert.equal(parseDateArg('2026-02-31'), null);
+});
+
+test('other ways of naming a day are whole days too; a bare year or month is refused', () => {
+  for (const text of ['2026-3-1', '2026/03/01', ' 2026-03-01 ', 'March 1, 2026']) {
+    const parsed = parseDateArg(text);
+    assert.equal(parsed.dateOnly, true, text);
+    assert.deepEqual([parsed.date.getFullYear(), parsed.date.getMonth(), parsed.date.getDate(), parsed.date.getHours()], [2026, 2, 1, 0], text);
+  }
+  assert.equal(parseDateArg('2026-03-01t09:30').dateOnly, false);
+  // Date would read each of these as UTC, landing on the previous local day west of Greenwich.
+  for (const text of ['2026', '2026-12', '2026-12-01Z', '2026-12-01+00:00']) assert.equal(parseDateArg(text), null, text);
+});
+
+test('day boundaries where daylight saving starts at midnight', { skip: process.platform === 'win32' }, () => {
+  // In Beirut, 29 March 2026 has no 00:00: the day starts at 01:00. The next
+  // day must still start at 00:00, not inherit the 01:00.
+  const dates = fileURLToPath(new URL('../dist/utils/dates.js', import.meta.url));
+  const script = `
+    const { startOfLocalDay, localISOString } = await import(${JSON.stringify('file://' + dates)});
+    const noon = new Date(2026, 2, 29, 12);
+    console.log(JSON.stringify([0, 1, 7].map(n => localISOString(startOfLocalDay(noon, n)))));`;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, TZ: 'Asia/Beirut' }, encoding: 'utf-8' });
+  assert.deepEqual(JSON.parse(out), ['2026-03-29T01:00:00+03:00', '2026-03-30T00:00:00+03:00', '2026-04-05T00:00:00+03:00']);
+  assert.equal(startOfLocalDay(new Date(2026, 5, 15, 14), 1).getDate(), 16);
+});
+
+test('pathState tells a missing path from one that cannot be examined', { skip: process.getuid?.() === 0 }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apple-mcp-perm-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'locked'));
+  writeFileSync(join(dir, 'locked', 'file'), 'x');
+  assert.equal(pathState(join(dir, 'locked', 'file')), 'present');
+  assert.equal(pathState(join(dir, 'nope')), 'missing');
+  chmodSync(join(dir, 'locked'), 0o000);
+  try {
+    assert.equal(pathState(join(dir, 'locked', 'file')), 'denied');
+  } finally {
+    chmodSync(join(dir, 'locked'), 0o700);
+  }
 });
 
 test('local formatting round-trips and day arithmetic keeps wall-clock time', () => {

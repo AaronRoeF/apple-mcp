@@ -1,6 +1,6 @@
 import { runJXA } from './utils/jxa.js';
 import { strArg, requireStr, boolArg } from './utils/args.js';
-import { parseDateArg, startOfLocalDay, addLocalDays } from './utils/dates.js';
+import { parseDateArg, startOfLocalDay, localDateString } from './utils/dates.js';
 import { ok, err, guard, UserError, type ToolResult } from './utils/result.js';
 
 const log = (...args: unknown[]) => console.error('[apple-reminders]', ...args);
@@ -139,7 +139,11 @@ function handleSearch(args: Record<string, unknown>) {
   return ok(filterByName(all, query));
 }
 
-function handleCreate(args: Record<string, unknown>) {
+/**
+ * Turn create arguments into what the script needs. Split out from the
+ * handler so the date and priority handling can be tested without the app.
+ */
+export function createReminderParams(args: Record<string, unknown>) {
   const name = requireStr(args, 'name');
   const list = strArg(args, 'list_name');
   const body = strArg(args, 'body');
@@ -159,16 +163,26 @@ function handleCreate(args: Record<string, unknown>) {
     throw new UserError('Invalid due_date — use ISO 8601 format (e.g. 2026-03-01 or 2026-03-01T09:00)');
   }
 
-  const result = runJXA(jxaCreateReminder, {
-    name,
-    list: list ?? null,
-    body: body ?? null,
-    priority: priorityMap[priority],
-    dueMs: due ? due.date.getTime() : null,
-    allDay: due ? due.dateOnly : false,
-  }, JXA);
+  return {
+    params: {
+      name,
+      list: list ?? null,
+      body: body ?? null,
+      priority: priorityMap[priority],
+      dueMs: due ? due.date.getTime() : null,
+      allDay: due ? due.dateOnly : false,
+    },
+    priority,
+    // An all-day reminder is a calendar day, not an instant: report the date.
+    allDayDate: due?.dateOnly ? localDateString(due.date) : null,
+  };
+}
+
+function handleCreate(args: Record<string, unknown>) {
+  const { params, priority, allDayDate } = createReminderParams(args);
+  const result = runJXA(jxaCreateReminder, params, JXA);
   if ('error' in result) return err(result.error);
-  return ok({ ...result, ...(due?.dateOnly ? { all_day: true } : {}), priority });
+  return ok({ ...result, ...(allDayDate ? { due_date: allDayDate, all_day: true } : {}), priority });
 }
 
 function handleComplete(args: Record<string, unknown>) {
@@ -205,8 +219,8 @@ function isDueRange(value: string): value is DueRange {
 /** Keep the incomplete reminders whose due date falls in the given range. */
 export function filterDue(items: ReminderItem[], range: DueRange, now: Date): ReminderItem[] {
   const todayStart = startOfLocalDay(now).getTime();
-  const tomorrowStart = addLocalDays(startOfLocalDay(now), 1).getTime();
-  const weekEnd = addLocalDays(startOfLocalDay(now), 7).getTime();
+  const tomorrowStart = startOfLocalDay(now, 1).getTime();
+  const weekEnd = startOfLocalDay(now, 7).getTime();
 
   return items
     .filter(item => {
@@ -390,6 +404,12 @@ export function jxaCompleteReminder(p: { name: string | null; id: string | null;
     lists = app.lists();
   }
 
+  // Look in every list before acting, so the count of other open reminders
+  // with this name covers all of them, not just the list of the first hit.
+  var wanted = String(p.name).toLowerCase();
+  var firstList = null;
+  var firstId = null;
+  var total = 0;
   for (var li = 0; li < lists.length; li++) {
     var list = lists[li];
     var ids = null;
@@ -400,23 +420,28 @@ export function jxaCompleteReminder(p: { name: string | null; id: string | null;
     }
 
     if (ids === null) {
-      // Filtered read refused — walk the list instead.
+      // Filtered read refused — walk the list instead. The filter above
+      // ignores case, so this does too.
       ids = [];
       var items = list.reminders();
       for (var ri = 0; ri < items.length; ri++) {
-        if (items[ri].name() === p.name && !items[ri].completed()) ids.push(items[ri].id());
+        if (String(items[ri].name()).toLowerCase() === wanted && !items[ri].completed()) ids.push(items[ri].id());
       }
     }
 
-    if (ids.length > 0) {
-      var match = list.reminders.byId(ids[0]);
-      var matchName = match.name();
-      match.completed = true;
-      var result: { success: true; name: string; list: string | null; remaining_matches?: number } =
-        { success: true, name: matchName, list: list.name() };
-      if (ids.length > 1) result.remaining_matches = ids.length - 1;
-      return result;
+    total += ids.length;
+    if (firstId === null && ids.length > 0) {
+      firstList = list;
+      firstId = ids[0];
     }
   }
-  return { error: 'Reminder not found: ' + p.name };
+  if (firstId === null || firstList === null) return { error: 'Reminder not found: ' + p.name };
+
+  var match = firstList.reminders.byId(firstId);
+  var matchName = match.name();
+  match.completed = true;
+  var result: { success: true; name: string; list: string | null; remaining_matches?: number } =
+    { success: true, name: matchName, list: firstList.name() };
+  if (total > 1) result.remaining_matches = total - 1;
+  return result;
 }

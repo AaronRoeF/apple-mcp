@@ -47,9 +47,15 @@ export function localISOString(date: Date): string {
   );
 }
 
-/** Midnight at the start of a Date's local day. */
-export function startOfLocalDay(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+/**
+ * The start of a Date's local day, or of the day `offsetDays` away.
+ *
+ * Built from calendar fields each time. Where daylight saving starts at
+ * midnight (Beirut, Cairo, Santiago, Havana) that day begins at 01:00, and
+ * stepping from it with setDate() would carry the 01:00 into every later day.
+ */
+export function startOfLocalDay(date: Date, offsetDays = 0): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + offsetDays);
 }
 
 /** The same local wall-clock time `days` later (DST-safe, unlike adding 86400 s). */
@@ -77,7 +83,12 @@ export interface ParsedDate {
  */
 export function parseDateArg(value: string): ParsedDate | null {
   const trimmed = value.trim();
-  const dayMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  // A year or a year and month names no day; Date would read it as UTC.
+  if (/^\d{4}([-/]\d{1,2})?$/.test(trimmed)) return null;
+  // A date with a zone but no time ("2026-12-01Z") is read as UTC midnight too.
+  if (/^\d{4}-\d{2}-\d{2}(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) return null;
+
+  const dayMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(trimmed);
   if (dayMatch) {
     const [year, month, day] = [Number(dayMatch[1]), Number(dayMatch[2]), Number(dayMatch[3])];
     const date = new Date(year, month - 1, day);
@@ -86,5 +97,8 @@ export function parseDateArg(value: string): ParsedDate | null {
     return { date, dateOnly: true };
   }
   const date = new Date(trimmed);
-  return Number.isNaN(date.getTime()) ? null : { date, dateOnly: false };
+  if (Number.isNaN(date.getTime())) return null;
+  // "March 1, 2026" names a day just as "2026-03-01" does: no clock time in it.
+  const hasTime = /\d{1,2}:\d{2}|T\d/i.test(trimmed);
+  return { date: hasTime ? date : startOfLocalDay(date), dateOnly: !hasTime };
 }

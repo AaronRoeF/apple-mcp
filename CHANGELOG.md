@@ -17,7 +17,9 @@ at all:
   occurrence of a series could ever match a date.
 - A multi-day event shows up on each day it spans, not just the day it starts.
 - `apple_calendar_range` reads a plain date as a day in your timezone. It used
-  to be read as UTC, shifting the range by your UTC offset.
+  to be read as UTC, shifting the range by your UTC offset. `2026-3-1`,
+  `2026/03/01` and `March 1, 2026` count as whole days too; a bare year or
+  year-month is refused.
 - All-day events are returned as dates with `all_day: true`; timed events as
   local time with an offset. Cancelled and hidden events are left out.
 
@@ -42,7 +44,8 @@ parsed directly. Reading List items gain `date_added` and `preview`.
 **Notes**
 
 - `apple_notes_create` flattened multi-line text into one line and treated
-  `<` … `>` as markup. Plain text is now stored as written.
+  `<` … `>` as markup. Line breaks and angle brackets are now kept. (Runs of
+  spaces and tabs are still passed through as typed; Notes may collapse them.)
 - A fractional `limit` failed with "datatype mismatch"; a negative one
   returned the entire library. Applies to every tool that takes a count.
 - Notes in Recently Deleted were listed, searched and counted.
@@ -56,7 +59,8 @@ parsed directly. Reading List items gain `date_added` and `preview`.
   account (work Exchange, a second CardDAV account) were invisible. Every
   account with Contacts enabled is now read.
 - "Largest" could select the leftover store of an account whose Contacts sync
-  had been turned off. Those are now skipped.
+  had been turned off. Those are now skipped, including when no account has
+  Contacts on and everything lives in On My Mac.
 - Birthdays came back as a UTC timestamp, with year 1604 when none was set.
   They are now `YYYY-MM-DD`, or `--MM-DD` without a year.
 
@@ -101,6 +105,27 @@ parsed directly. Reading List items gain `date_added` and `preview`.
 - `apple_calendar_range` accepts `limit`. Calendars list their account.
   Contacts results name their `source` account when there is more than one.
 - A test suite (`npm test`) that runs against fixture databases, and CI.
+
+### Found in review before release
+
+An independent review of this branch reproduced the following on fixtures;
+all are fixed and tested.
+
+- A database macOS refuses to let the server see was reported as "not
+  found" where it should have pointed at Full Disk Access.
+- Where daylight saving starts at midnight (Beirut, Cairo, Santiago, Havana),
+  "today" ran an hour into tomorrow on the day the clocks change.
+- A multi-day event straddling the edge of Calendar's occurrence table was
+  listed twice; a repeating event already under way could be reported as its
+  own "next occurrence".
+- Completing a reminder by name counted other open reminders of that name in
+  one list only.
+- A contact record with no identifier of its own could resolve to a different
+  person in another account; a group could be fetched as an empty contact.
+- If the Notes app could not resolve a note by id, the title fallback could
+  return a different note with the same title. It now refuses to guess.
+- History search reported the latest *matching* visit, not the page's latest.
+- Events on a disabled account's calendar were listed.
 
 ### Not verified
 

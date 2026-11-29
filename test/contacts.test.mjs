@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { join } from 'node:path';
 
 import { handleContactsTool, resolveContactSources, formatBirthday } from '../dist/contacts.js';
@@ -168,4 +168,44 @@ test('no address book at all', t => {
 test('formatBirthday', () => {
   assert.equal(formatBirthday(at(1990, 7, 4)), '1990-07-04');
   assert.equal(formatBirthday(at(1604, 2, 29)), '--02-29');
+});
+
+test('with Contacts off for every account, the leftover store is still not chosen', t => {
+  // Everything lives in On My Mac; the iCloud store on disk is a leftover and is the larger file.
+  const home = makeHome(t);
+  buildStore(home, '', [person({ pk: 5, uid: 'L1:ABPerson', first: 'Live', last: 'Local' })]);
+  buildStore(home, 'Sources/ICLOUD', [person({ pk: 6, uid: 'S1:ABPerson', first: 'Stale', last: 'Leftover' })], 400_000);
+  makeDB(home, ACCOUNTS, db => {
+    db.exec(`
+      CREATE TABLE ZACCOUNTTYPE (Z_PK INTEGER PRIMARY KEY, ZACCOUNTTYPEDESCRIPTION TEXT);
+      CREATE TABLE ZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZIDENTIFIER TEXT, ZACCOUNTTYPE INTEGER, ZPARENTACCOUNT INTEGER);
+      CREATE TABLE ZDATACLASS (Z_PK INTEGER PRIMARY KEY, ZNAME BLOB);
+      CREATE TABLE Z_2ENABLEDDATACLASSES (Z_2ENABLEDACCOUNTS INTEGER, Z_7ENABLEDDATACLASSES INTEGER);
+      INSERT INTO ZACCOUNTTYPE VALUES (1, 'iCloud'), (2, 'CardDAV');
+      INSERT INTO ZACCOUNT VALUES (1, 'P-ICLOUD', 1, NULL), (11, 'ICLOUD', 2, 1);
+    `);
+    db.prepare(`INSERT INTO ZDATACLASS VALUES (1, ?)`).run(Buffer.from('com.apple.Dataclass.Mail'));
+    db.exec(`INSERT INTO Z_2ENABLEDDATACLASSES VALUES (1, 1)`);
+  });
+
+  assert.deepEqual(resolveContactSources().map(s => s.id), ['local']);
+  assert.deepEqual(call(handleContactsTool, 'apple_contacts_search', { query: 'l' }).map(c => c.name), ['Live Local']);
+});
+
+test('a record without its own identifier gets an id that still finds it; groups are not contacts', t => {
+  const home = makeHome(t);
+  buildAddressBook(home);
+  // Strip the identifier from the work-account contact, which shares row number 10 with an iCloud contact.
+  const db = new Database(join(home, AB, 'Sources/WORK', 'AddressBook-v22.abcddb'));
+  db.prepare(`UPDATE ZABCDRECORD SET ZUNIQUEID = NULL WHERE Z_PK = 10`).run();
+  db.close();
+
+  const [alan] = call(handleContactsTool, 'apple_contacts_search', { query: 'turing' });
+  assert.equal(alan.id, '10@WORK');
+  const got = call(handleContactsTool, 'apple_contacts_get', { id: alan.id });
+  assert.equal(got.last_name, 'Turing'); // not Ada Lovelace, row 10 of the first store
+  assert.equal(got.id, '10@WORK');
+
+  assert.match(call(handleContactsTool, 'apple_contacts_get', { id: 'G1:ABGroup' }).error, /Contact not found/);
+  assert.match(call(handleContactsTool, 'apple_contacts_get', { id: 1 }).error, /Contact not found/);
 });

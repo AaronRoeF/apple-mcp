@@ -1,10 +1,5 @@
 import Database from 'better-sqlite3';
-import { existsSync } from 'fs';
-import { expandHome } from './paths.js';
-
-const FULL_DISK_ACCESS_HINT =
-  'macOS may be blocking access. Grant Full Disk Access to the app that launches this server ' +
-  '(your terminal, Claude Desktop, etc.) in System Settings > Privacy & Security > Full Disk Access, then restart it.';
+import { expandHome, pathState, FULL_DISK_ACCESS_HINT } from './paths.js';
 
 /**
  * Open a SQLite database in read-only mode.
@@ -12,9 +7,9 @@ const FULL_DISK_ACCESS_HINT =
  */
 export function openDB(path: string): Database.Database {
   const resolved = expandHome(path);
-  if (!existsSync(resolved)) {
-    throw new Error(`Database not found: ${path}`);
-  }
+  const state = pathState(resolved);
+  if (state === 'missing') throw new Error(`Database not found: ${path}`);
+  if (state === 'denied') throw new Error(`Cannot open ${path}. ${FULL_DISK_ACCESS_HINT}`);
   try {
     return new Database(resolved, { readonly: true, fileMustExist: true });
   } catch (error: unknown) {

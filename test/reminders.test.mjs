@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 import {
   jxaCollectReminders, jxaReminderLists, jxaRemindersInList, jxaAllReminders,
-  jxaCreateReminder, jxaCompleteReminder, filterDue, filterByName,
+  jxaCreateReminder, jxaCompleteReminder, filterDue, filterByName, createReminderParams,
 } from '../dist/reminders.js';
 
 // --- A minimal fake of the Reminders scripting interface ---
@@ -226,4 +226,44 @@ test('filterDue buckets by local day', () => {
 test('filterByName is a case-insensitive substring match', () => {
   const items = [{ name: 'Call Sam' }, { name: 'email SAMANTHA' }, { name: 'Other' }];
   assert.deepEqual(filterByName(items, 'sam').map(i => i.name), ['Call Sam', 'email SAMANTHA']);
+});
+
+for (const [label, options] of [['bulk reads', { bulk: true }], ['per-reminder fallback', { bulk: false }]]) {
+  test(`complete by name counts the other matches in every list (${label})`, () => {
+    const app = sampleApp(options);
+    install(app);
+    // Three open "Call Sam": one in Inbox, two in Work. No list given.
+    assert.deepEqual(jxaCompleteReminder({ name: 'Call Sam', id: null, list: null }), { success: true, name: 'Call Sam', list: 'Inbox', remaining_matches: 2 });
+    assert.equal(app._lists[0]._store[2].completed(), true);
+    assert.equal(app._lists[1]._store[1].completed(), false);
+  });
+}
+
+test('the fallback walk matches names without regard to case, as the filter does', () => {
+  const app = sampleApp({ bulk: false });
+  install(app);
+  assert.equal(jxaCompleteReminder({ name: 'buy MILK', id: null, list: null }).success, true);
+});
+
+test('createReminderParams: a plain date is all-day on that local day; a date-time is timed', () => {
+  // Regression for "due 1 December created a reminder on 30 November".
+  const allDay = createReminderParams({ name: 'Pay rent', due_date: '2026-12-01', priority: 'high', list_name: 'Home' });
+  assert.deepEqual(allDay.params, {
+    name: 'Pay rent', list: 'Home', body: null, priority: 1,
+    dueMs: new Date(2026, 11, 1).getTime(), allDay: true,
+  });
+  assert.equal(allDay.allDayDate, '2026-12-01');
+
+  const timed = createReminderParams({ name: 'Call', due_date: '2026-12-01T09:30' });
+  assert.equal(timed.params.dueMs, new Date(2026, 11, 1, 9, 30).getTime());
+  assert.equal(timed.params.allDay, false);
+  assert.equal(timed.allDayDate, null);
+  assert.equal(timed.params.priority, 0);
+
+  assert.equal(createReminderParams({ name: 'No date' }).params.dueMs, null);
+  assert.deepEqual([1, 5, 9].map((n, i) => createReminderParams({ name: 'x', priority: ['high', 'medium', 'low'][i] }).params.priority), [1, 5, 9]);
+  assert.throws(() => createReminderParams({ name: 'x', priority: 'urgent' }), /Invalid priority/);
+  assert.throws(() => createReminderParams({ name: 'x', due_date: 'soon' }), /Invalid due_date/);
+  assert.throws(() => createReminderParams({ name: 'x', due_date: '2026-12' }), /Invalid due_date/);
+  assert.throws(() => createReminderParams({}), /Missing required parameter: name/);
 });

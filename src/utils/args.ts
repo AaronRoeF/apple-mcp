@@ -36,7 +36,7 @@ export function requireStr(args: Args, key: string): string {
 /** Read a boolean argument. Accepts true/false and "true"/"false". */
 export function boolArg(args: Args, key: string, fallback = false): boolean {
   const raw = args[key];
-  if (raw === undefined || raw === null) return fallback;
+  if (raw === undefined || raw === null || raw === '') return fallback;
   if (typeof raw === 'boolean') return raw;
   if (raw === 'true') return true;
   if (raw === 'false') return false;

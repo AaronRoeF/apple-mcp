@@ -1,8 +1,8 @@
 import { execFileSync } from 'child_process';
-import { existsSync, readFileSync } from 'fs';
+import { readFileSync } from 'fs';
 import { openDB } from './utils/sqlite.js';
 import { coreDataToISO, unixToCoreData } from './utils/dates.js';
-import { expandHome } from './utils/paths.js';
+import { expandHome, pathState, FULL_DISK_ACCESS_HINT } from './utils/paths.js';
 import { parseBinaryPlist } from './utils/bplist.js';
 import { intArg, strArg, requireStr, likePattern } from './utils/args.js';
 import { ok, err, guard, type ToolResult } from './utils/result.js';
@@ -113,18 +113,20 @@ function handleSearchHistory(args: Record<string, unknown>) {
   const db = openDB(HISTORY_DB_PATH);
   try {
     // One row per page, not per visit — otherwise a page opened fifty times
-    // fills the whole result. SQLite takes the bare columns from the row
-    // that supplies MAX(), so the title is the one from the latest visit.
+    // fills the whole result. A page matches if its URL or the title of any
+    // visit matches; the row then shows its most recent visit of all. SQLite
+    // takes the bare columns from the row that supplies MAX(), so the title
+    // is the one from that latest visit.
     const rows = db.prepare(`
       SELECT
         hi.url,
         hi.visit_count,
         hv.title,
         MAX(hv.visit_time) AS visit_time
-      FROM history_visits hv
-      JOIN history_items hi ON hv.history_item = hi.id
+      FROM history_items hi
+      JOIN history_visits hv ON hv.history_item = hi.id
       WHERE hi.url LIKE @p ESCAPE '\\'
-        OR hv.title LIKE @p ESCAPE '\\'
+        OR hi.id IN (SELECT history_item FROM history_visits WHERE title LIKE @p ESCAPE '\\')
       GROUP BY hi.id
       ORDER BY visit_time DESC
       LIMIT @limit
@@ -241,17 +243,16 @@ interface PlistNode {
  */
 function readBookmarksPlist(): PlistNode | null {
   const path = expandHome(BOOKMARKS_PLIST_PATH);
-  if (!existsSync(path)) return null;
+  const state = pathState(path);
+  if (state === 'missing') return null;
+  if (state === 'denied') throw new Error(`Cannot read Safari's Bookmarks.plist. ${FULL_DISK_ACCESS_HINT}`);
 
   let data: Buffer;
   try {
     data = readFileSync(path);
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Cannot read Safari's Bookmarks.plist. Grant Full Disk Access to the app that launches this server in ` +
-      `System Settings > Privacy & Security > Full Disk Access. (${message})`
-    );
+    throw new Error(`Cannot read Safari's Bookmarks.plist. ${FULL_DISK_ACCESS_HINT} (${message})`);
   }
 
   if (data.toString('latin1', 0, 6) !== 'bplist') {

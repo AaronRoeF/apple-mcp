@@ -36,7 +36,7 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
 | `apple_notes_get` | Get full plaintext body of a note by id or exact title |
 | `apple_notes_folders` | List all folders with note counts |
 | `apple_notes_recent` | Get N most recently modified notes |
-| `apple_notes_by_folder` | Get all notes in a specific folder |
+| `apple_notes_by_folder` | Get notes in a specific folder (50 by default; raise `limit` for more) |
 | `apple_notes_create` | Create a new plain-text note (default folder, or one you name) |
 | `apple_notes_stats` | Aggregate stats: total notes, per-folder counts, date range |
 
@@ -103,9 +103,9 @@ No network requests. No API keys. Everything stays on your Mac.
 ### Things worth knowing
 
 - **Calendar** reads Calendar's own table of expanded occurrences, so a weekly meeting appears on each day it happens. That table covers a window of a few years around today; outside it, a repeating event appears only at its first date. Event times are local with a UTC offset (`2026-03-01T09:30:00-08:00`); all-day events use plain dates. Events you have declined are still listed.
-- **Contacts** reads every account that has Contacts switched on (iCloud, Exchange, Google, …) and ignores the data macOS leaves behind for accounts where it is switched off. Contact ids are strings and are unique across accounts.
+- **Contacts** reads every account that has Contacts switched on (iCloud, Exchange, Google, …) and ignores the data macOS leaves behind for accounts where it is switched off. It learns which is which from the macOS accounts database; if that can't be read, it falls back to the single largest store. Contact ids are strings and are unique across accounts.
 - **Notes** leaves out anything in Recently Deleted. Titles are not unique — `apple_notes_get` accepts the `id` shown by list and search, and says so when a title matches more than one note.
-- **Dates you pass in**: a plain date such as `2026-03-01` means that day in your own timezone.
+- **Dates you pass in**: a plain date such as `2026-03-01` (or `2026/3/1`, or `March 1, 2026`) means that whole day in your own timezone. A year or a year and month alone is refused, not guessed at.
 
 ## Development
 

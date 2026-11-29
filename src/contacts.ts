@@ -1,10 +1,10 @@
 import type Database from 'better-sqlite3';
 import { openDB, columnsOf } from './utils/sqlite.js';
 import { coreDataToDate, coreDataToISO } from './utils/dates.js';
-import { homeDir } from './utils/paths.js';
+import { homeDir, pathState, FULL_DISK_ACCESS_HINT } from './utils/paths.js';
 import { intArg, requireStr, likePattern } from './utils/args.js';
 import { ok, err, guard, UserError, type ToolResult } from './utils/result.js';
-import { existsSync, readdirSync, statSync } from 'fs';
+import { readdirSync, statSync } from 'fs';
 import { join } from 'path';
 
 const DB_NAME = 'AddressBook-v22.abcddb';
@@ -40,7 +40,9 @@ export interface ContactSource {
  */
 export function resolveContactSources(): ContactSource[] {
   const root = join(homeDir(), 'Library', 'Application Support', 'AddressBook');
-  if (!existsSync(root)) {
+  const rootState = pathState(root);
+  if (rootState === 'denied') throw new Error(`Cannot read the Apple Contacts directory. ${FULL_DISK_ACCESS_HINT}`);
+  if (rootState === 'missing') {
     throw new Error(
       `Apple Contacts directory not found at: ${root}\n` +
       'The path may differ on this macOS version.'
@@ -48,28 +50,39 @@ export function resolveContactSources(): ContactSource[] {
   }
 
   const found: ContactSource[] = [];
+  let denied = false;
   const add = (path: string, id: string) => {
     try {
-      if (existsSync(path)) found.push({ path, id, kind: id === 'local' ? 'On My Mac' : null, size: statSync(path).size });
+      found.push({ path, id, kind: id === 'local' ? 'On My Mac' : null, size: statSync(path).size });
     } catch (e) {
-      log(`Skipping unreadable store ${path}:`, e instanceof Error ? e.message : String(e));
+      const code = (e as { code?: string }).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      denied = true;
+      log(`Skipping unreadable store ${id}:`, e instanceof Error ? e.message : String(e));
     }
   };
 
   add(join(root, DB_NAME), 'local');
   const sourcesDir = join(root, 'Sources');
-  if (existsSync(sourcesDir)) {
-    for (const entry of readdirSync(sourcesDir, { withFileTypes: true })) {
-      if (entry.isDirectory()) add(join(sourcesDir, entry.name, DB_NAME), entry.name);
+  if (pathState(sourcesDir) !== 'missing') {
+    try {
+      for (const entry of readdirSync(sourcesDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) add(join(sourcesDir, entry.name, DB_NAME), entry.name);
+      }
+    } catch (e) {
+      denied = true;
+      log('Cannot list contact sources:', e instanceof Error ? e.message : String(e));
     }
   }
   if (found.length === 0) {
+    if (denied) throw new Error(`Cannot read the Apple Contacts databases. ${FULL_DISK_ACCESS_HINT}`);
     throw new Error(`No Apple Contacts databases found under: ${root}`);
   }
 
   const accounts = readContactAccounts(found.filter(s => s.id !== 'local').map(s => s.id));
   const bySize = (a: ContactSource, b: ContactSource) => b.size - a.size;
 
+  let candidates = found;
   if (accounts) {
     const active = found.filter(s => s.id !== 'local' && accounts.get(s.id)?.enabled);
     if (active.length > 0) {
@@ -77,11 +90,19 @@ export function resolveContactSources(): ContactSource[] {
       const local = found.filter(s => s.id === 'local');
       return [...active.sort(bySize), ...local];
     }
+    // No account has Contacts on (for instance, everything lives in On My
+    // Mac). A store known to be switched off must still not be chosen.
+    const notSwitchedOff = found.filter(s => accounts.get(s.id)?.enabled !== false);
+    if (notSwitchedOff.length > 0) candidates = notSwitchedOff;
   }
 
-  // No account information: the largest store is the best single guess.
-  const largest = [...found].sort(bySize)[0];
-  log(`Could not determine active accounts; using the largest store only (${largest.id}).`);
+  // No usable account information: the largest remaining store is the best single guess.
+  const largest = [...candidates].sort(bySize)[0];
+  log(
+    candidates === found
+      ? `Could not determine active accounts; using the largest store only (${largest.id}).`
+      : `No account has Contacts enabled; using the largest store that is not switched off (${largest.id}).`
+  );
   return [largest];
 }
 
@@ -93,7 +114,7 @@ export function resolveContactSources(): ContactSource[] {
 function readContactAccounts(ids: string[]): Map<string, { enabled: boolean; kind: string | null }> | null {
   if (ids.length === 0) return null;
   const path = join(homeDir(), 'Library', 'Accounts', 'Accounts4.sqlite');
-  if (!existsSync(path)) return null;
+  if (pathState(path) !== 'present') return null;
 
   let db: Database.Database | null = null;
   try {
@@ -295,11 +316,14 @@ function handleGet(args: Record<string, unknown>) {
   const raw = args.id;
   if (raw === undefined || raw === null || raw === '') throw new UserError('Missing required parameter: id');
   const id = String(raw);
-  // Older versions of this server handed out the row number as the id.
-  const byRowNumber = /^\d+$/.test(id);
+  // "<row>@<store>" is the id of a record that has no identifier of its own.
+  const inStore = /^(\d+)@(.+)$/.exec(id);
+  // Older versions of this server handed out the bare row number as the id.
+  const byRowNumber = inStore !== null || /^\d+$/.test(id);
 
   const sources = resolveContactSources();
-  for (const source of byRowNumber ? sources.slice(0, 1) : sources) {
+  const searchIn = inStore ? sources.filter(s => s.id === inStore[2]) : byRowNumber ? sources.slice(0, 1) : sources;
+  for (const source of searchIn) {
     const db = openDB(source.path);
     try {
       const row = db.prepare(`
@@ -319,7 +343,8 @@ function handleGet(args: Record<string, unknown>) {
           r.ZMODIFICATIONDATE AS modified
         FROM ZABCDRECORD r
         WHERE ${byRowNumber ? 'r.Z_PK = ?' : 'r.ZUNIQUEID = ?'}
-      `).get(byRowNumber ? Number(id) : id) as ContactDetailRow | undefined;
+          AND ${IS_CONTACT}
+      `).get(byRowNumber ? Number(inStore ? inStore[1] : id) : id) as ContactDetailRow | undefined;
       if (!row) continue;
 
       const emails = db.prepare(`
@@ -337,7 +362,7 @@ function handleGet(args: Record<string, unknown>) {
       `).all(row.pk) as Array<{ number: string | null; label: string | null }>;
 
       return ok({
-        id: row.uid ?? String(row.pk),
+        id: row.uid ?? `${row.pk}@${source.id}`,
         first_name: row.first_name || null,
         last_name: row.last_name || null,
         organization: row.organization || null,
@@ -482,7 +507,7 @@ function formatContact(sources: ContactSource[]) {
     const nameParts = [row.first_name, row.last_name].filter(Boolean);
     return {
       // The contact's own identifier: unique across accounts, unlike a row number.
-      id: row.uid ?? String(row.pk),
+      id: row.uid ?? `${row.pk}@${row.source?.id ?? 'local'}`,
       name: nameParts.length > 0 ? nameParts.join(' ') : row.organization || '(unnamed)',
       organization: row.organization || null,
       job_title: row.job_title || null,

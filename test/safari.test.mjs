@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { handleSafariTool } from '../dist/safari.js';
@@ -47,6 +47,10 @@ test('search history: one row per page with its latest visit; wildcards are lite
 
   // Three visits to the same page used to come back as three results.
   assert.deepEqual(search('docs').map(h => [h.url, h.title]), [['https://www.example.com/docs', 'Docs — latest']]);
+  // Matching only an older visit's title still reports the page's most recent visit.
+  const viaOldTitle = search('old title');
+  assert.equal(viaOldTitle.length, 1);
+  assert.equal(viaOldTitle[0].visited_at, search('docs')[0].visited_at);
   assert.deepEqual(search('example').map(h => h.domain), ['news.example.org', 'example.com', 'old.example.net']);
   assert.deepEqual(search('100%').map(h => h.title), ['News 100%']);
   assert.deepEqual(search('a_b').map(h => h.domain), ['news.example.org']);
@@ -56,6 +60,20 @@ test('search history: one row per page with its latest visit; wildcards are lite
 test('history without the database explains itself', t => {
   makeHome(t);
   assert.match(call(handleSafariTool, 'apple_safari_history').error, /Database not found: ~\/Library\/Safari\/History.db/);
+});
+
+test('a folder macOS will not let us read is reported as blocked, not as missing', { skip: process.getuid?.() === 0 }, t => {
+  const home = makeHome(t);
+  buildHistory(home);
+  buildBookmarks(home);
+  const dir = join(home, 'Library/Safari');
+  chmodSync(dir, 0o000);
+  try {
+    assert.match(call(handleSafariTool, 'apple_safari_history').error, /Cannot open .*History\.db.*Full Disk Access/);
+    assert.match(call(handleSafariTool, 'apple_safari_bookmarks').error, /Cannot read Safari's Bookmarks\.plist.*Full Disk Access/);
+  } finally {
+    chmodSync(dir, 0o700); // so the temp home can be removed
+  }
 });
 
 const BOOKMARKS_XML = `<?xml version="1.0" encoding="UTF-8"?>

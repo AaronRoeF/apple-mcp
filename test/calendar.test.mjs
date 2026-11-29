@@ -76,6 +76,23 @@ function buildCalendar(home, path = MODERN_PATH) {
     add(7, 'Late party', cd(day(-1, 22)), cd(day(0)));
     occ.run({ day: cd(day(-1)), event: 7, date: cd(day(-1, 22)), start: null, end: cd(day(0)) });
 
+    // 10: on a calendar whose account is disabled — hidden, like the calendar itself.
+    add(10, 'Old account event', cd(day(0, 16)), cd(day(0, 17)), { calendar: 3 });
+    occ.run({ day: cd(day(0)), event: 10, date: cd(day(0, 16)), start: null, end: cd(day(0, 17)) });
+
+    // 11: a conference that began before the occurrence cache and runs into it.
+    // Its rows inside the window and its own start date both match a range
+    // that straddles the edge.
+    add(11, 'Edge conference', cd(day(-366, 9)), cd(day(-364, 17)));
+    occ.run({ day: cd(day(-365)), event: 11, date: cd(day(-365)), start: cd(day(-366, 9)), end: cd(day(-364, 17)) });
+    occ.run({ day: cd(day(-364)), event: 11, date: cd(day(-364)), start: cd(day(-366, 9)), end: cd(day(-364, 17)) });
+
+    // 12: a repeating two-day offsite, one occurrence under way now and one next week.
+    add(12, 'Offsite', cd(day(-30, 0)), cd(day(-29, 23, 59)), { recurring: 1 });
+    occ.run({ day: cd(day(-1)), event: 12, date: cd(day(-1)), start: null, end: cd(day(0, 23, 59)) });
+    occ.run({ day: cd(day(0)), event: 12, date: cd(day(0)), start: cd(day(-1)), end: cd(day(0, 23, 59)) });
+    occ.run({ day: cd(day(6)), event: 12, date: cd(day(6)), start: null, end: cd(day(7, 23, 59)) });
+
     // 8 and 9: long before the occurrence cache begins.
     add(8, 'Ancient meeting', cd(day(-2000, 10)), cd(day(-2000, 11)));
     add(9, 'Ancient holiday', floating(day(-2000)), floating(day(-2000), 23, 59, 59), { allDay: 1 });
@@ -86,9 +103,9 @@ test('today: timed, recurring and in-progress multi-day events; no cancelled or 
   buildCalendar(makeHome(t));
   const events = call(handleCalendarTool, 'apple_calendar_today');
 
-  assert.deepEqual(events.map(e => e.title), ['Trip', 'Standup', 'Weekly 50% sync']);
+  assert.deepEqual(events.map(e => e.title), ['Trip', 'Offsite', 'Standup', 'Weekly 50% sync']);
 
-  const [trip, standup, weekly] = events;
+  const [trip, , standup, weekly] = events;
   assert.deepEqual(
     { start: trip.start, end: trip.end, all_day: trip.all_day },
     { start: localDateString(day(-1)), end: localDateString(day(1)), all_day: true },
@@ -116,11 +133,16 @@ test('range: a plain date covers the whole local day, end inclusive', t => {
 
   // A date-time bound is exact, not widened to the day.
   const morning = range(localISOString(day(0, 9)), localISOString(day(0, 10, 30)));
-  assert.deepEqual(morning.map(e => e.title), ['Trip', 'Standup']);
+  assert.deepEqual(morning.map(e => e.title), ['Trip', 'Offsite', 'Standup']);
 
   assert.equal(range(localDateString(day(-1)), tomorrow, { limit: 2 }).length, 2);
   assert.match(range('garbage', tomorrow).error, /Invalid start_date/);
-  assert.match(range(tomorrow, localDateString(day(-3))).error, /must not be before/);
+  assert.match(range(tomorrow, localDateString(day(-3))).error, /must be after/);
+  // Unpadded and slash dates are whole days too.
+  const d = day(1);
+  const loose = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+  assert.deepEqual(range(loose, loose).map(e => e.title), ['Trip', 'Dentist']);
+  assert.deepEqual(range(tomorrow, loose.replace(/-/g, '/')).map(e => e.title), ['Trip', 'Dentist']);
   assert.match(call(handleCalendarTool, 'apple_calendar_range', { start_date: tomorrow }).error, /Missing required parameter: end_date/);
 });
 
@@ -179,7 +201,7 @@ test('calendars: listed with their account, disabled accounts left out', t => {
 
 test('finds the store at the pre-Sonoma location too', t => {
   buildCalendar(makeHome(t), LEGACY_PATH);
-  assert.equal(call(handleCalendarTool, 'apple_calendar_today').length, 3);
+  assert.equal(call(handleCalendarTool, 'apple_calendar_today').length, 4);
 });
 
 test('clear errors when the store is missing or unrecognised', t => {
@@ -187,4 +209,25 @@ test('clear errors when the store is missing or unrecognised', t => {
   assert.match(call(handleCalendarTool, 'apple_calendar_today').error, /Apple Calendar database not found/);
   makeDB(home, MODERN_PATH, db => db.exec('CREATE TABLE ZCALENDARITEM (Z_PK INTEGER)'));
   assert.match(call(handleCalendarTool, 'apple_calendar_today').error, /Unsupported Calendar database layout/);
+});
+
+test('an event that straddles the edge of the occurrence cache is listed once', t => {
+  buildCalendar(makeHome(t));
+  const events = call(handleCalendarTool, 'apple_calendar_range', {
+    start_date: localDateString(day(-367)), end_date: localDateString(day(-363)),
+  });
+  assert.deepEqual(events.map(e => e.title), ['Edge conference']);
+});
+
+test('next_occurrence is never an occurrence already under way', t => {
+  buildCalendar(makeHome(t));
+  const [offsite] = call(handleCalendarTool, 'apple_calendar_search', { query: 'offsite' });
+  assert.equal(offsite.recurring, true);
+  assert.equal(offsite.next_occurrence, localISOString(day(6)));
+});
+
+test('events on a disabled account are hidden everywhere', t => {
+  buildCalendar(makeHome(t));
+  assert.deepEqual(call(handleCalendarTool, 'apple_calendar_search', { query: 'old account' }), []);
+  assert.ok(!call(handleCalendarTool, 'apple_calendar_upcoming', { count: 50 }).some(e => e.title === 'Old account event'));
 });
