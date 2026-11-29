@@ -1,12 +1,19 @@
 import { runJXA } from './utils/jxa.js';
+import { strArg, requireStr, boolArg } from './utils/args.js';
+import { parseDateArg, startOfLocalDay, addLocalDays } from './utils/dates.js';
+import { ok, err, guard, UserError, type ToolResult } from './utils/result.js';
 
 const log = (...args: unknown[]) => console.error('[apple-reminders]', ...args);
+
+// JXA globals, available only inside functions shipped to osascript.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+declare const Application: any;
 
 /** Tool definitions for Apple Reminders */
 export const remindersTools = [
   {
     name: 'apple_reminders_lists',
-    description: 'List all reminder lists with reminder counts. Returns a JSON array of {name, count}.',
+    description: 'List all reminder lists with reminder counts. Returns a JSON array of {name, count, incomplete}.',
     inputSchema: {
       type: 'object' as const,
       properties: {},
@@ -14,7 +21,7 @@ export const remindersTools = [
   },
   {
     name: 'apple_reminders_list',
-    description: 'Get all reminders in a specific list. Returns name, completed, due date, priority, and notes for each.',
+    description: 'Get all reminders in a specific list. Returns id, name, completed, due date, priority, and notes for each.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -26,7 +33,7 @@ export const remindersTools = [
   },
   {
     name: 'apple_reminders_due',
-    description: 'Get reminders due today, this week, or overdue. Only returns incomplete reminders.',
+    description: 'Get reminders due today, in the next 7 days, or overdue (due before today). Only returns incomplete reminders.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -53,8 +60,8 @@ export const remindersTools = [
       type: 'object' as const,
       properties: {
         name: { type: 'string', description: 'Reminder name/title' },
-        list_name: { type: 'string', description: 'Target list name (default: first list)' },
-        due_date: { type: 'string', description: 'Due date as ISO 8601 string (optional)' },
+        list_name: { type: 'string', description: 'Target list name (default: the default list)' },
+        due_date: { type: 'string', description: 'Due date as ISO 8601 (optional). A plain date (2026-03-01) makes an all-day reminder on that day; add a time (2026-03-01T09:00) for a timed one.' },
         priority: { type: 'string', description: 'Priority: "high", "medium", "low", or "none" (default "none")' },
         body: { type: 'string', description: 'Notes/body text (optional)' },
       },
@@ -63,21 +70,21 @@ export const remindersTools = [
   },
   {
     name: 'apple_reminders_complete',
-    description: 'Mark a reminder as complete by name. Optionally narrow search to a specific list.',
+    description: 'Mark a reminder as complete, by name or by id (from list/search results). Optionally narrow a name search to a specific list.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         name: { type: 'string', description: 'Reminder name to mark complete' },
+        id: { type: 'string', description: 'Reminder id from list/search results — unambiguous, unlike a name' },
         list_name: { type: 'string', description: 'List name to narrow search (optional)' },
       },
-      required: ['name'],
     },
   },
 ];
 
 /** Handle a Reminders tool call. Returns null if tool name not recognized. */
-export function handleRemindersTool(name: string, args: Record<string, unknown>): { content: Array<{ type: string; text: string }>; isError?: boolean } | null {
-  try {
+export function handleRemindersTool(name: string, args: Record<string, unknown>): ToolResult | null {
+  return guard(log, () => {
     switch (name) {
       case 'apple_reminders_lists':
         return handleLists();
@@ -94,281 +101,322 @@ export function handleRemindersTool(name: string, args: Record<string, unknown>)
       default:
         return null;
     }
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    log('Error:', message);
-    return {
-      content: [{ type: 'text', text: `Error: ${message}` }],
-      isError: true,
-    };
-  }
+  });
 }
+
+const JXA = { app: 'Reminders', helpers: [jxaCollectReminders] };
 
 // --- Tool handlers ---
 
 function handleLists() {
-  const script = `
-    var app = Application('Reminders');
-    var lists = app.lists();
-    var result = [];
-    for (var i = 0; i < lists.length; i++) {
-      result.push({
-        name: lists[i].name(),
-        count: lists[i].reminders.length
-      });
-    }
-    JSON.stringify(result);
-  `;
-
-  const result = runJXA(script);
-  return ok(JSON.parse(result));
+  return ok(runJXA(jxaReminderLists, null, JXA));
 }
 
 function handleList(args: Record<string, unknown>) {
-  const listName = args.list_name as string;
-  if (!listName) return err('Missing required parameter: list_name');
+  const list = requireStr(args, 'list_name');
+  const includeCompleted = boolArg(args, 'include_completed');
 
-  const includeCompleted = (args.include_completed as boolean) || false;
-  const escapedName = escapeForJXA(listName);
-
-  const script = `
-    var app = Application('Reminders');
-    var lists = app.lists.whose({name: '${escapedName}'});
-    if (lists.length === 0) {
-      JSON.stringify({error: 'List not found: ${escapedName}'});
-    } else {
-      var list = lists[0];
-      var reminders = list.reminders();
-      var result = [];
-      for (var i = 0; i < reminders.length; i++) {
-        var r = reminders[i];
-        var isCompleted = r.completed();
-        if (!${includeCompleted} && isCompleted) continue;
-        var dueDate = r.dueDate();
-        var pri = r.priority();
-        var priLabel = pri === 1 ? 'high' : pri === 5 ? 'medium' : pri === 9 ? 'low' : 'none';
-        result.push({
-          name: r.name(),
-          completed: isCompleted,
-          due_date: dueDate ? dueDate.toISOString() : null,
-          priority: priLabel,
-          body: r.body() || null
-        });
-      }
-      JSON.stringify(result);
-    }
-  `;
-
-  const result = runJXA(script);
-  const parsed = JSON.parse(result);
-  if (parsed.error) return err(parsed.error);
-  return ok(parsed);
+  const result = runJXA(jxaRemindersInList, { list, includeCompleted }, JXA);
+  if ('error' in result) return err(result.error);
+  return ok(result.items);
 }
 
 function handleDue(args: Record<string, unknown>) {
-  const range = (args.range as string) || 'today';
-
-  if (!['today', 'week', 'overdue'].includes(range)) {
-    return err('Invalid range. Must be "today", "week", or "overdue".');
+  const range = strArg(args, 'range') ?? 'today';
+  if (!isDueRange(range)) {
+    throw new UserError('Invalid range. Must be "today", "week", or "overdue".');
   }
 
-  const script = `
-    var app = Application('Reminders');
-    var now = new Date();
-    var todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-    var todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-    var weekEnd = new Date(todayStart.getTime() + 7 * 24 * 60 * 60 * 1000);
-    var range = '${range}';
-
-    var result = [];
-    var lists = app.lists();
-    for (var li = 0; li < lists.length; li++) {
-      var reminders = lists[li].reminders();
-      for (var ri = 0; ri < reminders.length; ri++) {
-        var r = reminders[ri];
-        if (r.completed()) continue;
-        var dueDate = r.dueDate();
-        if (!dueDate) continue;
-
-        var include = false;
-        if (range === 'today') {
-          include = (dueDate >= todayStart && dueDate <= todayEnd);
-        } else if (range === 'week') {
-          include = (dueDate >= todayStart && dueDate < weekEnd);
-        } else if (range === 'overdue') {
-          include = (dueDate < todayStart);
-        }
-
-        if (include) {
-          var pri = r.priority();
-          var priLabel = pri === 1 ? 'high' : pri === 5 ? 'medium' : pri === 9 ? 'low' : 'none';
-          result.push({
-            name: r.name(),
-            list: lists[li].name(),
-            due_date: dueDate.toISOString(),
-            priority: priLabel,
-            body: r.body() || null
-          });
-        }
-      }
-    }
-    JSON.stringify(result);
-  `;
-
-  const result = runJXA(script);
-  return ok(JSON.parse(result));
+  const all = runJXA(jxaAllReminders, { includeCompleted: false }, JXA);
+  return ok(filterDue(all, range, new Date()));
 }
 
 function handleSearch(args: Record<string, unknown>) {
-  const query = args.query as string;
-  if (!query) return err('Missing required parameter: query');
+  const query = requireStr(args, 'query');
+  const includeCompleted = boolArg(args, 'include_completed');
 
-  const includeCompleted = (args.include_completed as boolean) || false;
-  const escapedQuery = escapeForJXA(query);
-
-  const script = `
-    var app = Application('Reminders');
-    var query = '${escapedQuery}'.toLowerCase();
-    var result = [];
-    var lists = app.lists();
-    for (var li = 0; li < lists.length; li++) {
-      var reminders = lists[li].reminders();
-      for (var ri = 0; ri < reminders.length; ri++) {
-        var r = reminders[ri];
-        var isCompleted = r.completed();
-        if (!${includeCompleted} && isCompleted) continue;
-        var name = r.name();
-        if (name && name.toLowerCase().indexOf(query) !== -1) {
-          var dueDate = r.dueDate();
-          var pri = r.priority();
-          var priLabel = pri === 1 ? 'high' : pri === 5 ? 'medium' : pri === 9 ? 'low' : 'none';
-          result.push({
-            name: name,
-            list: lists[li].name(),
-            completed: isCompleted,
-            due_date: dueDate ? dueDate.toISOString() : null,
-            priority: priLabel,
-            body: r.body() || null
-          });
-        }
-      }
-    }
-    JSON.stringify(result);
-  `;
-
-  const result = runJXA(script);
-  return ok(JSON.parse(result));
+  const all = runJXA(jxaAllReminders, { includeCompleted }, JXA);
+  return ok(filterByName(all, query));
 }
 
 function handleCreate(args: Record<string, unknown>) {
-  const name = args.name as string;
-  if (!name) return err('Missing required parameter: name');
-
-  const listName = args.list_name as string | undefined;
-  const dueDate = args.due_date as string | undefined;
-  const priority = (args.priority as string) || 'none';
-  const body = args.body as string | undefined;
+  const name = requireStr(args, 'name');
+  const list = strArg(args, 'list_name');
+  const body = strArg(args, 'body');
+  const dueArg = strArg(args, 'due_date');
+  const priority = strArg(args, 'priority') ?? 'none';
 
   const priorityMap: Record<string, number> = { high: 1, medium: 5, low: 9, none: 0 };
-  const priorityNum = priorityMap[priority];
-  if (priorityNum === undefined) {
-    return err('Invalid priority. Must be "high", "medium", "low", or "none".');
+  if (!Object.hasOwn(priorityMap, priority)) {
+    throw new UserError('Invalid priority. Must be "high", "medium", "low", or "none".');
   }
 
-  const escapedName = escapeForJXA(name);
-  const escapedListName = listName ? escapeForJXA(listName) : null;
-  const escapedBody = body ? escapeForJXA(body) : null;
+  // Resolve the date here rather than in the script: a plain "2026-03-01"
+  // must mean that day locally, not UTC midnight (the previous day in the
+  // Americas).
+  const due = dueArg !== undefined ? parseDateArg(dueArg) : null;
+  if (dueArg !== undefined && !due) {
+    throw new UserError('Invalid due_date — use ISO 8601 format (e.g. 2026-03-01 or 2026-03-01T09:00)');
+  }
 
-  const script = `
-    var app = Application('Reminders');
-    var targetList;
-    ${escapedListName
-      ? `var matchedLists = app.lists.whose({name: '${escapedListName}'});
-         if (matchedLists.length === 0) {
-           JSON.stringify({error: 'List not found: ${escapedListName}'});
-         } else {
-           targetList = matchedLists[0];
-         }`
-      : `targetList = app.defaultList();`
-    }
-    if (targetList) {
-      var props = {name: '${escapedName}', priority: ${priorityNum}};
-      ${escapedBody ? `props.body = '${escapedBody}';` : ''}
-      var r = app.Reminder(props);
-      targetList.reminders.push(r);
-      ${dueDate ? `r.dueDate = new Date('${escapeForJXA(dueDate)}');` : ''}
-      JSON.stringify({
-        success: true,
-        name: r.name(),
-        list: targetList.name(),
-        due_date: ${dueDate ? `r.dueDate().toISOString()` : 'null'},
-        priority: '${priority}'
-      });
-    }
-  `;
-
-  const result = runJXA(script);
-  const parsed = JSON.parse(result);
-  if (parsed.error) return err(parsed.error);
-  return ok(parsed);
+  const result = runJXA(jxaCreateReminder, {
+    name,
+    list: list ?? null,
+    body: body ?? null,
+    priority: priorityMap[priority],
+    dueMs: due ? due.date.getTime() : null,
+    allDay: due ? due.dateOnly : false,
+  }, JXA);
+  if ('error' in result) return err(result.error);
+  return ok({ ...result, ...(due?.dateOnly ? { all_day: true } : {}), priority });
 }
 
 function handleComplete(args: Record<string, unknown>) {
-  const name = args.name as string;
-  if (!name) return err('Missing required parameter: name');
+  const name = strArg(args, 'name');
+  const id = strArg(args, 'id');
+  const list = strArg(args, 'list_name');
+  if (name === undefined && id === undefined) {
+    throw new UserError('Missing required parameter: name (or id)');
+  }
 
-  const listName = args.list_name as string | undefined;
-  const escapedName = escapeForJXA(name);
-  const escapedListName = listName ? escapeForJXA(listName) : null;
+  const result = runJXA(jxaCompleteReminder, { name: name ?? null, id: id ?? null, list: list ?? null }, JXA);
+  if ('error' in result) return err(result.error);
+  return ok(result);
+}
 
-  const script = `
-    var app = Application('Reminders');
-    var found = false;
-    var lists = app.lists();
-    for (var li = 0; li < lists.length; li++) {
-      ${escapedListName ? `if (lists[li].name() !== '${escapedListName}') continue;` : ''}
-      var reminders = lists[li].reminders();
-      for (var ri = 0; ri < reminders.length; ri++) {
-        var r = reminders[ri];
-        if (r.name() === '${escapedName}' && !r.completed()) {
-          r.completed = true;
-          found = true;
-          JSON.stringify({
-            success: true,
-            name: r.name(),
-            list: lists[li].name()
-          });
-          break;
-        }
+// --- Filtering (plain functions, run in Node) ---
+
+export interface ReminderItem {
+  id: string | null;
+  name: string;
+  list: string;
+  completed: boolean;
+  due_date: string | null;
+  priority: string;
+  body: string | null;
+}
+
+export type DueRange = 'today' | 'week' | 'overdue';
+
+function isDueRange(value: string): value is DueRange {
+  return value === 'today' || value === 'week' || value === 'overdue';
+}
+
+/** Keep the incomplete reminders whose due date falls in the given range. */
+export function filterDue(items: ReminderItem[], range: DueRange, now: Date): ReminderItem[] {
+  const todayStart = startOfLocalDay(now).getTime();
+  const tomorrowStart = addLocalDays(startOfLocalDay(now), 1).getTime();
+  const weekEnd = addLocalDays(startOfLocalDay(now), 7).getTime();
+
+  return items
+    .filter(item => {
+      if (item.completed || !item.due_date) return false;
+      const due = new Date(item.due_date).getTime();
+      if (range === 'today') return due >= todayStart && due < tomorrowStart;
+      if (range === 'week') return due >= todayStart && due < weekEnd;
+      return due < todayStart;
+    })
+    .sort((a, b) => new Date(a.due_date!).getTime() - new Date(b.due_date!).getTime());
+}
+
+/** Case-insensitive substring match on the reminder name. */
+export function filterByName(items: ReminderItem[], query: string): ReminderItem[] {
+  const needle = query.toLowerCase();
+  return items.filter(item => item.name && item.name.toLowerCase().includes(needle));
+}
+
+// --- JXA scripts (run inside osascript; must be self-contained) ---
+//
+// These are ordinary functions whose source is shipped to osascript. Inside
+// them `Application` is JXA's, element collections such as `list.reminders`
+// are object specifiers, and calling a property on a collection
+// (`coll.name()`) fetches it for every element in one Apple event.
+
+/**
+ * Read the reminders of one list as plain objects.
+ *
+ * Asks for each property once for the whole list — a handful of Apple events
+ * however long the list is. Reading reminder by reminder costs several events
+ * each and times out on lists with a long completed history. If the bulk
+ * read is refused, falls back to that slower walk.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function jxaCollectReminders(list: any, listName: string, includeCompleted: boolean): ReminderItem[] {
+  function label(n: number) { return !n ? 'none' : n <= 4 ? 'high' : n === 5 ? 'medium' : 'low'; }
+  function iso(d: Date | null | undefined) { return d ? d.toISOString() : null; }
+
+  var out: ReminderItem[] = [];
+  var i;
+  try {
+    var coll = includeCompleted ? list.reminders : list.reminders.whose({ completed: false });
+    var names = coll.name();
+    if (names.length === 0) return out;
+    var ids = coll.id();
+    var done = includeCompleted ? coll.completed() : null;
+    var dues = coll.dueDate();
+    var pris = coll.priority();
+    var bodies = coll.body();
+    if (ids.length !== names.length || dues.length !== names.length ||
+        pris.length !== names.length || bodies.length !== names.length ||
+        (done && done.length !== names.length)) {
+      throw new Error('bulk read returned uneven columns');
+    }
+    for (i = 0; i < names.length; i++) {
+      out.push({
+        id: ids[i],
+        name: names[i],
+        list: listName,
+        completed: done ? !!done[i] : false,
+        due_date: iso(dues[i]),
+        priority: label(pris[i]),
+        body: bodies[i] || null,
+      });
+    }
+    return out;
+  } catch (e) {
+    out = [];
+  }
+
+  var items = list.reminders();
+  for (i = 0; i < items.length; i++) {
+    var r = items[i];
+    var isDone = !!r.completed();
+    if (isDone && !includeCompleted) continue;
+    out.push({
+      id: r.id(),
+      name: r.name(),
+      list: listName,
+      completed: isDone,
+      due_date: iso(r.dueDate()),
+      priority: label(r.priority()),
+      body: r.body() || null,
+    });
+  }
+  return out;
+}
+
+export function jxaReminderLists(): Array<{ name: string; count: number; incomplete: number | null }> {
+  var app = Application('Reminders');
+  var lists = app.lists();
+  var out = [];
+  for (var i = 0; i < lists.length; i++) {
+    var incomplete = null;
+    try { incomplete = lists[i].reminders.whose({ completed: false }).length; } catch (e) { incomplete = null; }
+    out.push({ name: lists[i].name(), count: lists[i].reminders.length, incomplete: incomplete });
+  }
+  return out;
+}
+
+export function jxaRemindersInList(p: { list: string; includeCompleted: boolean }): { items: ReminderItem[] } | { error: string } {
+  var app = Application('Reminders');
+  var matches = app.lists.whose({ name: p.list });
+  if (matches.length === 0) return { error: 'List not found: ' + p.list };
+  var list = matches[0];
+  return { items: jxaCollectReminders(list, list.name(), p.includeCompleted) };
+}
+
+export function jxaAllReminders(p: { includeCompleted: boolean }): ReminderItem[] {
+  var app = Application('Reminders');
+  var lists = app.lists();
+  var out: ReminderItem[] = [];
+  for (var i = 0; i < lists.length; i++) {
+    out = out.concat(jxaCollectReminders(lists[i], lists[i].name(), p.includeCompleted));
+  }
+  return out;
+}
+
+export function jxaCreateReminder(p: {
+  name: string;
+  list: string | null;
+  body: string | null;
+  priority: number;
+  dueMs: number | null;
+  allDay: boolean;
+}): { success: true; name: string; list: string; due_date: string | null } | { error: string } {
+  var app = Application('Reminders');
+  var target;
+  if (p.list) {
+    var matches = app.lists.whose({ name: p.list });
+    if (matches.length === 0) return { error: 'List not found: ' + p.list };
+    target = matches[0];
+  } else {
+    target = app.defaultList();
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  var props: any = { name: p.name, priority: p.priority };
+  if (p.body) props.body = p.body;
+  var r = app.Reminder(props);
+  target.reminders.push(r);
+
+  var due = null;
+  if (p.dueMs !== null) {
+    var when = new Date(p.dueMs);
+    if (p.allDay) {
+      try { r.alldayDueDate = when; } catch (e) { r.dueDate = when; }
+    } else {
+      r.dueDate = when;
+    }
+    due = when.toISOString();
+  }
+  return { success: true, name: p.name, list: target.name(), due_date: due };
+}
+
+export function jxaCompleteReminder(p: { name: string | null; id: string | null; list: string | null }):
+  { success: true; name: string; list: string | null; remaining_matches?: number } | { error: string } {
+  var app = Application('Reminders');
+
+  if (p.id) {
+    var target;
+    var targetName;
+    try {
+      target = app.reminders.byId(p.id);
+      targetName = target.name(); // throws if the id does not resolve
+    } catch (e) {
+      return { error: 'Reminder not found: ' + p.id };
+    }
+    if (target.completed()) return { error: 'Reminder is already completed: ' + targetName };
+    var targetList = null;
+    try { targetList = target.container().name(); } catch (e) { targetList = null; }
+    target.completed = true;
+    return { success: true, name: targetName, list: targetList };
+  }
+
+  var lists;
+  if (p.list) {
+    lists = app.lists.whose({ name: p.list })();
+    if (lists.length === 0) return { error: 'List not found: ' + p.list };
+  } else {
+    lists = app.lists();
+  }
+
+  for (var li = 0; li < lists.length; li++) {
+    var list = lists[li];
+    var ids = null;
+    try {
+      ids = list.reminders.whose({ name: p.name, completed: false }).id();
+    } catch (e) {
+      ids = null;
+    }
+
+    if (ids === null) {
+      // Filtered read refused — walk the list instead.
+      ids = [];
+      var items = list.reminders();
+      for (var ri = 0; ri < items.length; ri++) {
+        if (items[ri].name() === p.name && !items[ri].completed()) ids.push(items[ri].id());
       }
-      if (found) break;
     }
-    if (!found) {
-      JSON.stringify({error: 'Reminder not found: ${escapedName}'});
+
+    if (ids.length > 0) {
+      var match = list.reminders.byId(ids[0]);
+      var matchName = match.name();
+      match.completed = true;
+      var result: { success: true; name: string; list: string | null; remaining_matches?: number } =
+        { success: true, name: matchName, list: list.name() };
+      if (ids.length > 1) result.remaining_matches = ids.length - 1;
+      return result;
     }
-  `;
-
-  const result = runJXA(script);
-  const parsed = JSON.parse(result);
-  if (parsed.error) return err(parsed.error);
-  return ok(parsed);
-}
-
-// --- Helpers ---
-
-function escapeForJXA(str: string): string {
-  return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"');
-}
-
-function ok(data: unknown) {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function err(message: string) {
-  return {
-    content: [{ type: 'text', text: message }],
-    isError: true,
-  };
+  }
+  return { error: 'Reminder not found: ' + p.name };
 }
