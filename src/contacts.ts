@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { openDB } from './utils/sqlite.js';
+import { openDB, columnsOf } from './utils/sqlite.js';
 import { coreDataToDate, coreDataToISO } from './utils/dates.js';
 import { homeDir } from './utils/paths.js';
 import { intArg, requireStr, likePattern } from './utils/args.js';
@@ -104,10 +104,12 @@ function readContactAccounts(ids: string[]): Map<string, { enabled: boolean; kin
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'Z_[0-9]*ENABLEDDATACLASSES'`
     ).get() as { name: string } | undefined;
     if (!link) return null;
-    const linkCols = (db.prepare(`PRAGMA table_info("${link.name}")`).all() as Array<{ name: string }>).map(c => c.name);
+    const linkCols = [...columnsOf(db, link.name)];
     const accountCol = linkCols.find(c => /ENABLEDACCOUNTS$/.test(c));
     const classCol = linkCols.find(c => /ENABLEDDATACLASSES$/.test(c));
     if (!accountCol || !classCol) return null;
+    // These names come from the database itself; quote them as identifiers.
+    const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
     const accounts = db.prepare(`
       SELECT a.ZIDENTIFIER AS id, a.Z_PK AS pk, a.ZPARENTACCOUNT AS parent,
@@ -123,9 +125,9 @@ function readContactAccounts(ids: string[]): Map<string, { enabled: boolean; kin
     // the contacts store belongs to a child account underneath it.
     const enabledClasses = db.prepare(`
       SELECT d.ZNAME AS name
-      FROM "${link.name}" e
-      JOIN ZDATACLASS d ON d.Z_PK = e."${classCol}"
-      WHERE e."${accountCol}" = ?
+      FROM ${ident(link.name)} e
+      JOIN ZDATACLASS d ON d.Z_PK = e.${ident(classCol)}
+      WHERE e.${ident(accountCol)} = ?
     `);
 
     const result = new Map<string, { enabled: boolean; kind: string | null }>();

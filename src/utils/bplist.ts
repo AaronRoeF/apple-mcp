@@ -111,8 +111,10 @@ export function parseBinaryPlist(buf: Buffer): unknown {
         const { length, start } = readLength(pos, low);
         const dict: Record<string, unknown> = {};
         for (let i = 0; i < length; i++) {
-          const key = readObject(readUInt(start + i * refSize, refSize));
-          dict[String(key)] = readObject(readUInt(start + (length + i) * refSize, refSize));
+          const key = String(readObject(readUInt(start + i * refSize, refSize)));
+          // Assigning "__proto__" would swap the object's prototype instead of setting a key.
+          if (key === '__proto__') continue;
+          dict[key] = readObject(readUInt(start + (length + i) * refSize, refSize));
         }
         value = dict;
         break;
