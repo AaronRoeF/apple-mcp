@@ -4,43 +4,52 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import { readFileSync } from 'fs';
 import { notesTools, handleNotesTool } from './notes.js';
 import { remindersTools, handleRemindersTool } from './reminders.js';
 import { safariTools, handleSafariTool } from './safari.js';
 import { calendarTools, handleCalendarTool } from './calendar.js';
 import { contactsTools, handleContactsTool } from './contacts.js';
+import type { ToolResult } from './utils/result.js';
 
 const log = (...args: unknown[]) => console.error('[apple-mcp]', ...args);
 
 // --- Module registry ---
 // Each module exports a tools array and a handler function.
-// To add a new module (e.g., Reminders, Calendar), import it and
-// add its tools/handler here.
+// To add a new module, import it and add its tools/handler here.
 
 interface ToolModule {
+  label: string;
   tools: Array<{
     name: string;
     description: string;
     inputSchema: Record<string, unknown>;
   }>;
-  handle: (name: string, args: Record<string, unknown>) => {
-    content: Array<{ type: string; text: string }>;
-    isError?: boolean;
-  } | null;
+  handle: (name: string, args: Record<string, unknown>) => ToolResult | null;
 }
 
 const modules: ToolModule[] = [
-  { tools: notesTools, handle: handleNotesTool },
-  { tools: remindersTools, handle: handleRemindersTool },
-  { tools: safariTools, handle: handleSafariTool },
-  { tools: calendarTools, handle: handleCalendarTool },
-  { tools: contactsTools, handle: handleContactsTool },
+  { label: 'Notes', tools: notesTools, handle: handleNotesTool },
+  { label: 'Reminders', tools: remindersTools, handle: handleRemindersTool },
+  { label: 'Safari', tools: safariTools, handle: handleSafariTool },
+  { label: 'Calendar', tools: calendarTools, handle: handleCalendarTool },
+  { label: 'Contacts', tools: contactsTools, handle: handleContactsTool },
 ];
+
+/** The version in package.json, so the server never reports a stale one. */
+function packageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 // --- MCP Server ---
 
 const server = new Server(
-  { name: 'apple-mcp', version: '1.0.0' },
+  { name: 'apple-mcp', version: packageVersion() },
   { capabilities: { tools: {} } },
 );
 
@@ -71,7 +80,8 @@ async function main() {
   log('Starting server...');
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  log('Server ready — 28 tools registered (8 Notes + 6 Reminders + 4 Safari + 5 Calendar + 5 Contacts)');
+  const total = modules.reduce((sum, m) => sum + m.tools.length, 0);
+  log(`Server ready — ${total} tools registered (${modules.map(m => `${m.tools.length} ${m.label}`).join(' + ')})`);
 }
 
 main().catch((error) => {
